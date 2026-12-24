@@ -1049,7 +1049,7 @@ class Account(object):
         self.last_error_detail = ""
         self.cooldown_until = 0.0
         # 运行时标记：上游返回 401 或 token 为空时置为 True，提示需重新登录
-        self.token_expired = bool(not self.access_token)
+        self.token_expired = bool(not self.access_token or data.get("tokenExpired"))
         # 上游账号级风控限制（403 / code 11140「账号存在异常行为，已被限制
         # 使用」）的解除时刻。与上面那些节流窗口不同，这一条**持久化**：上游的
         # 限制按小时到工作日计，网关重启 / 换身分 / 刷新 token 都不能让它重新
@@ -1242,6 +1242,7 @@ class Account(object):
             # note_restricted）。导出的文档会带上它供查看，导入侧
             # normalise_import_row() 不认这个字段，换机器不会把账号一起停掉。
             "restrictedUntil": self.restricted_until,
+            "tokenExpired": bool(getattr(self, "token_expired", False)),
             "credits": self.credits,
             # 账号档位（#505）。持久化：一天一次的计费摘要结论，重启后仍然
             # 有效；导入到另一台机器时按 VOLATILE_FIELDS 丢掉，不把上一台
@@ -2168,6 +2169,8 @@ class Account(object):
         if not nickname:
             raise RuntimeError("profile response has no nickname")
         if nickname and nickname != self.nickname:
+            if "*" in nickname and self.nickname and "*" not in self.nickname:
+                return self.nickname
             self.nickname = nickname
             directory = getattr(self, "accounts_dir", "")
             if not directory and self.path:
@@ -2240,6 +2243,11 @@ class Account(object):
             if "401" in err_msg or "Authorization" in err_msg or "Unauthorized" in err_msg:
                 self.token_expired = True
                 self._set_last_error("登录已过期 (HTTP 401)，请重新登录")
+                if self.path and os.path.exists(os.path.dirname(self.path)):
+                    try:
+                        self.save(os.path.dirname(self.path))
+                    except Exception:
+                        pass
             else:
                 self._set_last_error("refresh failed: %s" % exc)
             return False
@@ -2268,11 +2276,54 @@ class Account(object):
         """
         return bool(self.tasks_enabled)
 
+    def has_unused_starter_credits(self):
+        """新号赠送的初始积分（注册积分奖励 / 个人体验版）是否尚未用完。
+
+        当账号仍持有未过期且 remain > 0 的赠送包（如「Buddy AI个人拉新权益包 / 注册积分奖励」
+        或「Buddy AI个人体验版」）时返回 True；自动定时签到将跳过该账号，直到赠送积分耗尽。
+        若尚未拉取过 credits/packages（信息缺失），保守返回 True 避免误签新号。
+        """
+        credits = self.credits
+        if not isinstance(credits, dict):
+            return True
+        pkgs = credits.get("packages")
+        if not isinstance(pkgs, list) or not pkgs:
+            # 没有包明细时，若总剩余 > 100 视为新号赠送积分未用完
+            try:
+                return float(credits.get("remain") or 0) > 100.0
+            except (TypeError, ValueError):
+                return True
+        for p in pkgs:
+            if not isinstance(p, dict):
+                continue
+            if p.get("is_expired"):
+                continue
+            try:
+                rem = float(p.get("remain") or 0)
+            except (TypeError, ValueError):
+                rem = 0.0
+            if rem <= 0:
+                continue
+            name = str(p.get("name") or "")
+            reason = str(p.get("grant_reason") or "")
+            code = str(p.get("package_code") or "")
+            if (
+                "注册积分奖励" in reason
+                or "拉新权益包" in name
+                or "个人体验版" in name
+                or code in ("TCACA_code_030_BjSt89qTvr", "TCACA_code_008_cfWoLwvjU4")
+            ):
+                return True
+        return False
+
     def can_checkin(self):
         if self.realm != "cn":
             return False
         # 无个人成长体系：企业号上游直接拒，静态 Key 连个人身份都没有。
         if self.uses_enterprise_billing():
+            return False
+        # Token 已失效的账号不再拿死 Token 撞签到接口
+        if getattr(self, "token_expired", False) or not self.access_token:
             return False
         if not self.last_checkin:
             return True
@@ -3002,6 +3053,15 @@ class Account(object):
                         "data": payload.get("data")}
             return {"ok": False, "state": state, "code": code, "msg": msg, "error": msg}
         except urllib.error.HTTPError as exc:
+            if exc.code == 401:
+                self.token_expired = True
+                self._set_last_error("登录已过期，请重新登录")
+                if self.path and os.path.exists(os.path.dirname(self.path)):
+                    try:
+                        self.save(os.path.dirname(self.path))
+                    except Exception:
+                        pass
+                return {"ok": False, "error": "HTTP 401"}
             try:
                 raw_b = exc.read().decode("utf-8") or "{}"
                 body = json.loads(raw_b)
@@ -4196,7 +4256,7 @@ class CreditsRefresher(threading.Thread):
         chosen = None
         chosen_age = None
         for account in accounts:
-            if not account.enabled or not account.access_token:
+            if not account.enabled or not account.access_token or getattr(account, "token_expired", False):
                 continue
             if self._parked.get(account.uid, 0) > now:
                 continue
@@ -4415,6 +4475,9 @@ class AccountPool(object):
         with self._lock:
             existing = self.get(account.uid)
             if existing is not None:
+                # 若旧昵称已是完整手机号，新登录上游返回带星号的脱敏昵称（如 181****9624）时不覆盖
+                if ("*" in (account.nickname or "") or not account.nickname) and existing.nickname and "*" not in existing.nickname:
+                    account.nickname = existing.nickname
                 account.added_at = existing.added_at
                 account.path = existing.path
                 if not account.credits and existing.credits:

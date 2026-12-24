@@ -106,6 +106,10 @@ class Scheduler:
         # 今日已触发的网页活跃时段，防 30 秒轮询重复触发；重启后清空，
         # 账号级 can_daily_chat() 仍会挡住当天已完成的账号。
         self._daily_chat_done = {}
+        # 国内版单账号分散随机签到计划：{day: {uid: target_minute_of_day}}
+        # 每个账号每天独立抽一个随机时间（07:15~22:45），避免全池同一整点排队签到触发风控。
+        self._cn_checkin_plan = {}
+        self._cn_checkin_attempted = {}
         # 正在跑的网页活跃：uid8 -> {uid, started, budget}。面板要能看见「现在
         # 卡在哪个账号、还剩多少预算」，否则一次卡死只能是黑盒。
         self._daily_chat_live = {}
@@ -209,6 +213,11 @@ class Scheduler:
                     except Exception as exc:
                         self.log(f"网页活跃排程执行异常: {exc}")
                     time.sleep(35)
+                # 国内版随机分散签到（单账号各自随机时间 + 仅当新号赠送积分耗尽后才签）
+                try:
+                    self._run_random_cn_checkins(now)
+                except Exception as exc:
+                    self.log(f"国内随机签到执行异常: {exc}")
                 # 到达设定的整点前 1 分钟内触发
                 if cur_min == 0 and cur_hour in self.all_hours:
                     reason = f"整点排程命中 ({cur_hour}:00)"
@@ -277,6 +286,95 @@ class Scheduler:
         except Exception:
             pass
         return wait
+
+    def _cn_checkin_eligible(self, acc):
+        """该国内版账号是否符合自动签到条件：有效 Token + 启用任务 + 非受限 + 新号赠送积分已耗尽。"""
+        if acc.realm != "cn" or not acc.task_active():
+            return False
+        if getattr(acc, "token_expired", False) or not getattr(acc, "access_token", ""):
+            return False
+        if getattr(acc, "restricted_until", 0.0) > time.time():
+            return False
+        if not acc.can_checkin():
+            return False
+        if hasattr(acc, "has_unused_starter_credits") and acc.has_unused_starter_credits():
+            return False
+        return True
+
+    def _cn_checkin_plan_for_today(self, now=None):
+        """为每个符合条件的国内版账号生成今日唯一随机签到分钟数（07:15~22:45），彼此尽量错开。"""
+        now = time.localtime() if now is None else now
+        day = time.strftime("%Y-%m-%d", now)
+        for old_day in list(self._cn_checkin_plan):
+            if old_day != day:
+                self._cn_checkin_plan.pop(old_day, None)
+        for old_day in list(self._cn_checkin_attempted):
+            if old_day != day:
+                self._cn_checkin_attempted.pop(old_day, None)
+        plan = self._cn_checkin_plan.setdefault(day, {})
+        if not self.pool:
+            return day, plan
+        cur_min = now.tm_hour * 60 + now.tm_min
+        window_start = 7 * 60 + 15   # 07:15
+        window_end = 22 * 60 + 45    # 22:45
+        for acc in list(self.pool.accounts):
+            if not self._cn_checkin_eligible(acc):
+                continue
+            if acc.uid not in plan:
+                low = max(window_start, cur_min + 2)
+                if low >= window_end:
+                    # 当天窗口已过，顺延到次日再排
+                    continue
+                used = set(plan.values())
+                picked = None
+                for _ in range(30):
+                    cand = random.randint(low, window_end)
+                    if all(abs(cand - u) >= 8 for u in used):
+                        picked = cand
+                        break
+                if picked is None:
+                    picked = random.randint(low, window_end)
+                plan[acc.uid] = picked
+                uid8 = acc.uid[:8]
+                self.log(f"已为账号 [{uid8}] 排定今日随机签到时间 {picked // 60:02d}:{picked % 60:02d}")
+        return day, plan
+
+    def _run_random_cn_checkins(self, now=None):
+        """检查到点的单账号随机签到，逐个分散执行，不再整点全池集中扫。"""
+        if not self.pool:
+            return
+        now = time.localtime() if now is None else now
+        day, plan = self._cn_checkin_plan_for_today(now)
+        cur_min = now.tm_hour * 60 + now.tm_min
+        attempted = self._cn_checkin_attempted.setdefault(day, set())
+        due_accounts = []
+        for acc in list(self.pool.accounts):
+            target = plan.get(acc.uid)
+            if target is None or cur_min < target or acc.uid in attempted:
+                continue
+            if not self._cn_checkin_eligible(acc):
+                continue
+            due_accounts.append(acc)
+        if not due_accounts:
+            return
+        try:
+            if _proxy_module().restriction_hold_remaining("cn") > 0:
+                return
+        except Exception:
+            pass
+        for idx, acc in enumerate(due_accounts):
+            if self._stop_event.is_set():
+                break
+            if idx > 0:
+                time.sleep(random.uniform(5.0, 15.0))
+            attempted.add(acc.uid)
+            uid8 = acc.uid[:8] if acc.uid else "?"
+            self.log(f"账号 [{uid8}] 命中今日随机签到时段（新号赠送积分已耗尽），执行签到...")
+            res = acc.checkin(trigger="scheduler")
+            if res.get("ok"):
+                self.log(f"✓ 账号 [{uid8}] 随机签到成功: {res.get('msg')}")
+            else:
+                self.log(f"! 账号 [{uid8}] 随机签到未成功: {res.get('error') or res.get('msg')}")
 
     def _due_daily_chat_slot(self, now=None):
         """The HH:MM web-activity slot due right now, or "" when none is.
@@ -447,6 +545,9 @@ class Scheduler:
                 # 账号间随机错峰防并发风控（2~5秒浮动延时，issue #394）
                 time.sleep(random.uniform(2.0, 5.0))
             uid8 = acc.uid[:8] if acc.uid else "?"
+            # Token 已失效（401 / 需要重新登录）的账号直接跳过，不再反复拿死 Token 撞上游接口。
+            if getattr(acc, "token_expired", False) or not getattr(acc, "access_token", ""):
+                continue
             # 上游账号级风控限制（403 / code 11140）中的账号一律跳过：无人值守
             # 的巡检/打卡再去「试探」一次，只会让同一台设备上的其他账号连坐。
             # 限制期限是持久化的（wb_accounts.note_restricted），重启后仍然有效。
@@ -485,17 +586,22 @@ class Scheduler:
                         self.log(f"! 账号 [{uid8}] Token 保活刷新失败: {acc.last_error}")
 
             # 2. 如果是国内版账号，检查每日签到与猫猫旅行
+            # 注：常规自动签到已改为单账号随机分散执行（见 _run_random_cn_checkins），
+            # 整点巡检不再全池统一签到；仅在手动 force 触发时检查，且新号赠送积分未用完的跳过。
             if acc.realm == "cn" and task_active:
                 if run_checkin:
-                    if acc.can_checkin():
-                        self.log(f"检测到国内版账号 [{uid8}] 今日尚未签到，执行自动签到...")
-                        res = acc.checkin(trigger="scheduler")
-                        if res.get("ok"):
-                            checkin_count += 1
-                            self.log(f"✓ 账号 [{uid8}] 自动签到成功: {res.get('msg')}")
+                    if force and acc.can_checkin():
+                        if hasattr(acc, "has_unused_starter_credits") and acc.has_unused_starter_credits():
+                            self.log(f"跳过账号 [{uid8}] 签到：新号赠送积分尚未用完")
                         else:
-                            self.log(f"! 账号 [{uid8}] 自动签到未成功: {res.get('error') or res.get('msg')}")
-                        time.sleep(1.0)
+                            self.log(f"手动巡检：账号 [{uid8}] 赠送积分已耗尽且今日未签到，执行签到...")
+                            res = acc.checkin(trigger="scheduler")
+                            if res.get("ok"):
+                                checkin_count += 1
+                                self.log(f"✓ 账号 [{uid8}] 自动签到成功: {res.get('msg')}")
+                            else:
+                                self.log(f"! 账号 [{uid8}] 自动签到未成功: {res.get('error') or res.get('msg')}")
+                            time.sleep(1.0)
 
                     if acc.can_report_activity():
                         self.log(f"检测到国内版账号 [{uid8}] 今日尚未活跃上报，执行对话活跃上报...")
@@ -896,9 +1002,9 @@ class Scheduler:
         travel = _hhmm(self.travel_hours)
         keepalive = _hhmm(self.keepalive_hours)
         cat = _hhmm(self.cat_hours)
-        mode_cn = ("整点排程 (签到 %s · 猫猫旅行 %s · 每日活跃上报 · "
-                   "Token保活 %s · 夜猫 %s) + 模型额度窗口探针"
-                   % (checkin, travel, keepalive, cat))
+        mode_cn = ("单账号随机签到 (07:15-22:45 · 赠送积分耗尽后启用) · "
+                   "猫猫旅行 %s · 每日活跃上报 · Token保活 %s · 夜猫 %s + 窗口探针"
+                   % (travel, keepalive, cat))
         mode_intl = ("账号 Token 自动保活与凭证常驻 (每日 %s 集中巡检) "
                      "+ 模型额度窗口探针" % keepalive)
         return {

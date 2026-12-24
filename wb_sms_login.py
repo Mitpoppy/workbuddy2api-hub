@@ -464,6 +464,19 @@ class SmsLoginManager:
             time.sleep(1.0)
         if result.get("status") == "ok":
             account = result.get("account") or {}
+            # 短信登录已知真实手机号：上游若返回带星号脱敏昵称，回写成完整手机号
+            real_phone = str(sess.get("phone") or "").strip()
+            acc_uid = str(account.get("uid") or "")
+            if real_phone and acc_uid:
+                obj = self.pool.get(acc_uid)
+                if obj is not None and ("*" in (obj.nickname or "") or not obj.nickname):
+                    obj.nickname = real_phone
+                    if obj.path and os.path.exists(os.path.dirname(obj.path)):
+                        try:
+                            obj.save(os.path.dirname(obj.path))
+                        except Exception:
+                            pass
+                    account = obj.public()
             with self._lock:
                 # pool.poll_login already popped its own login record; only close
                 # the browser here.

@@ -5850,6 +5850,55 @@ html[data-ui="next"] .mobile-table-hint{display:none}
   html[data-ui="next"] #activityList table.data-cards td .badge{font-size:9.5px!important;padding:2px 7px!important}
 }
 
+/* ── 账号页去掉顶部区块跳转栏（账号列表 / 当前禁用 / 签到与活跃记录）── */
+#pageAccounts.page-nav-on.active{display:block!important}
+#pageAccounts.page-nav-on > .page-sidebar{display:none!important}
+#pageAccounts.page-nav-on > .page-nav-body{grid-column:1 / -1!important}
+
+/* ── 移动端收窄左右留白，扩大内容可用宽度 ───────────────────────── */
+@media (max-width:860px){
+  main,
+  html[data-ui="next"] #nextContent > main{
+    padding-left:6px!important;
+    padding-right:6px!important;
+  }
+  section,
+  html[data-ui="next"] main section{
+    padding-left:10px!important;
+    padding-right:10px!important;
+    border-radius:12px!important;
+  }
+  html[data-ui="next"] .realm-cards-grid{
+    margin-left:-6px!important;
+    margin-right:-6px!important;
+    padding-left:6px!important;
+    padding-right:6px!important;
+  }
+}
+@media (max-width:520px){
+  main,
+  html[data-ui="next"] #nextContent > main{
+    padding-left:4px!important;
+    padding-right:4px!important;
+  }
+  section,
+  html[data-ui="next"] main section{
+    padding-left:8px!important;
+    padding-right:8px!important;
+    border-radius:10px!important;
+  }
+  html[data-ui="next"] #nextTopbar{
+    padding-left:10px!important;
+    padding-right:10px!important;
+  }
+  html[data-ui="next"] .realm-cards-grid{
+    margin-left:-4px!important;
+    margin-right:-4px!important;
+    padding-left:4px!important;
+    padding-right:4px!important;
+  }
+}
+
 /* 移动端点击时不显示系统蓝灰色高亮框，交互反馈统一交给按钮/卡片自身。 */
 *{-webkit-tap-highlight-color:rgba(0,0,0,0);}
 </style>
