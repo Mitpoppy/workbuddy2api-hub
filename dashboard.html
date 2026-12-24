@@ -6173,8 +6173,9 @@ html[data-ui="next"] .mobile-table-hint{display:none}
       </div>
       <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap">
         <div class="credit-summary" style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;min-width:0">
-          <span id="tabIntlAvailCred" style="font-size:22px;font-weight:700;color:var(--accent2);letter-spacing:-.5px" title="可用积分：只算启用且未触发保留/限额护栏的账号之和，与「N/M 账号」同一口径">0</span>
-          <span style="font-size:12px;color:var(--dim)">/ <span id="tabIntlCredits" style="color:var(--fg);font-weight:600" title="总积分：全部账号（含停用）之和">0</span> 总积分 · <span id="tabIntlAccts" style="color:var(--fg);font-weight:600">0/0 账号</span></span>
+          <span style="display:inline-flex;align-items:baseline;gap:4px"><span class="credit-kind">总积分</span><span id="tabIntlCredits" style="font-size:19px;font-weight:700;color:var(--fg);letter-spacing:-.5px" title="总积分：全部账号（含停用/掉线/封号）之和">0</span></span>
+          <span style="display:inline-flex;align-items:baseline;gap:4px"><span class="credit-kind">可用积分</span><span id="tabIntlAvailCred" style="font-size:22px;font-weight:700;color:var(--accent2);letter-spacing:-.5px" title="可用积分：只算启用、未掉线、未封号/限制、未被限流与限额护栏挡住的账号之和">0</span></span>
+          <span style="font-size:12px;color:var(--dim)"><span id="tabIntlAccts" style="color:var(--fg);font-weight:600">0/0 账号</span></span>
         </div>
         <span id="tabIntlKeyBadge" class="badge s mini" style="font-weight:600">0 个 Key</span>
       </div>
@@ -6190,8 +6191,9 @@ html[data-ui="next"] .mobile-table-hint{display:none}
       </div>
       <div style="display:flex;align-items:flex-end;justify-content:space-between;gap:8px;flex-wrap:wrap">
         <div class="credit-summary" style="display:flex;align-items:baseline;gap:5px;flex-wrap:wrap;min-width:0">
-          <span id="tabCnAvailCred" style="font-size:22px;font-weight:700;color:var(--accent2);letter-spacing:-.5px" title="可用积分：只算启用且未触发保留/限额护栏的账号之和，与「N/M 账号」同一口径">0</span>
-          <span style="font-size:12px;color:var(--dim)">/ <span id="tabCnCredits" style="color:var(--fg);font-weight:600" title="总积分：全部账号（含停用）之和">0</span> 总积分 · <span id="tabCnAccts" style="color:var(--fg);font-weight:600">0/0 账号</span></span>
+          <span style="display:inline-flex;align-items:baseline;gap:4px"><span class="credit-kind">总积分</span><span id="tabCnCredits" style="font-size:19px;font-weight:700;color:var(--fg);letter-spacing:-.5px" title="总积分：全部账号（含停用/掉线/封号）之和">0</span></span>
+          <span style="display:inline-flex;align-items:baseline;gap:4px"><span class="credit-kind">可用积分</span><span id="tabCnAvailCred" style="font-size:22px;font-weight:700;color:var(--accent2);letter-spacing:-.5px" title="可用积分：只算启用、未掉线、未封号/限制、未被限流与限额护栏挡住的账号之和">0</span></span>
+          <span style="font-size:12px;color:var(--dim)"><span id="tabCnAccts" style="color:var(--fg);font-weight:600">0/0 账号</span></span>
         </div>
         <span id="tabCnKeyBadge" class="badge warn mini" style="font-weight:600">0 个 Key</span>
       </div>
@@ -9142,24 +9144,27 @@ function updateUI(){
   const cnAccts = allAccts.filter(a => a.realm === 'cn');
 
   const isAcctActive = a => a.enabled && !a.reserveBlocked && !a.dailyLimitBlocked && !a.creditLimitReached;
+  // 可用积分口径：只算真正还能用的账号 —— 启用、未掉线（凭证有效）、未封号/限制、
+  // 未处于限流冷却/熔断/降权，且未触发保留积分/日限额/积分限额护栏。
+  const isAcctUsable = a => accountIsHealthy(a) && !a.restrictedFor;
 
   let intlCred = 0, hasIntlCred = false, intlAvailCred = 0, hasIntlAvail = false;
   intlAccts.forEach(a => {
     if(a.credits && a.credits.remain != null){
       intlCred += a.credits.remain; hasIntlCred = true;
-      if(isAcctActive(a)){ intlAvailCred += a.credits.remain; hasIntlAvail = true; }
+      if(isAcctUsable(a)){ intlAvailCred += a.credits.remain; hasIntlAvail = true; }
     }
   });
   let cnCred = 0, hasCnCred = false, cnAvailCred = 0, hasCnAvail = false;
   cnAccts.forEach(a => {
     if(a.credits && a.credits.remain != null){
       cnCred += a.credits.remain; hasCnCred = true;
-      if(isAcctActive(a)){ cnAvailCred += a.credits.remain; hasCnAvail = true; }
+      if(isAcctUsable(a)){ cnAvailCred += a.credits.remain; hasCnAvail = true; }
     }
   });
 
-  const intlActive = intlAccts.filter(isAcctActive).length;
-  const cnActive = cnAccts.filter(isAcctActive).length;
+  const intlActive = intlAccts.filter(isAcctUsable).length;
+  const cnActive = cnAccts.filter(isAcctUsable).length;
 
   // 区域卡片：大字 = 可用积分（只算 isAcctActive——启用且未触发保留/限额
   // 护栏的账号，与旁边的 N/M 账号计数同一口径）；小字 = 总积分（全部账号
@@ -9167,14 +9172,14 @@ function updateUI(){
   const elIntlCred = document.getElementById("tabIntlCredits");
   if(elIntlCred) elIntlCred.textContent = hasIntlCred ? fmt(intlCred) : "—";
   const elIntlAvail = document.getElementById("tabIntlAvailCred");
-  if(elIntlAvail) elIntlAvail.innerHTML = '<span class="credit-kind">可用</span> ' + (hasIntlAvail ? fmt(intlAvailCred) : "—");
+  if(elIntlAvail) elIntlAvail.textContent = hasIntlAvail ? fmt(intlAvailCred) : "—";
   const elIntlAcct = document.getElementById("tabIntlAccts");
   if(elIntlAcct) elIntlAcct.innerHTML = '<b style="color:var(--accent)">' + intlActive + '</b>/' + intlAccts.length + ' 账号';
 
   const elCnCred = document.getElementById("tabCnCredits");
   if(elCnCred) elCnCred.textContent = hasCnCred ? fmt(cnCred) : "—";
   const elCnAvail = document.getElementById("tabCnAvailCred");
-  if(elCnAvail) elCnAvail.innerHTML = '<span class="credit-kind">可用</span> ' + (hasCnAvail ? fmt(cnAvailCred) : "—");
+  if(elCnAvail) elCnAvail.textContent = hasCnAvail ? fmt(cnAvailCred) : "—";
   const elCnAcct = document.getElementById("tabCnAccts");
   if(elCnAcct) elCnAcct.innerHTML = '<b style="color:var(--accent)">' + cnActive + '</b>/' + cnAccts.length + ' 账号';
 
